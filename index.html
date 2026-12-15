@@ -155,6 +155,7 @@
     .final-score { text-align: center; padding: 1.5rem; }
     .final-score .score { margin: .35rem 0; color: var(--green); font-size: clamp(2.4rem, 8vw, 4.5rem); font-weight: 900; letter-spacing: -.06em; }
     .footer-note { padding: .9rem 0 .3rem; text-align: center; color: #47675d; font-size: .85rem; }
+    h2[tabindex="-1"]:focus:not(:focus-visible) { outline: none; }
     .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
     @media (max-width: 720px) {
@@ -197,7 +198,8 @@
       <h1>🍋 Lemon Ledger</h1>
       <p>A little stand. A whole lot of sunshine math.</p>
     </header>
-    <div id="app" aria-live="polite"></div>
+    <div id="app"></div>
+    <p id="announcer" class="sr-only" aria-live="polite"></p>
     <footer class="footer-note">Made for sunny days, shrewd pricing, and the occasional soggy forecast.</footer>
   </main>
 
@@ -236,7 +238,32 @@
       { key: "cups", name: "Cups", unit: "cups", buttons: [20, 50] }
     ];
     const app = document.querySelector("#app");
+    const announcer = document.querySelector("#announcer");
     let game;
+
+    // Re-rendering replaces the DOM, so remember which control had focus and put it back.
+    function focusKey(el) {
+      if (!el || !app.contains(el)) return null;
+      if (el.id) return `#${el.id}`;
+      for (const attr of ["buy", "upgrade", "price", "action"]) {
+        if (el.dataset[attr] !== undefined) {
+          const amount = el.dataset.amount !== undefined ? `[data-amount="${el.dataset.amount}"]` : "";
+          return `[data-${attr}="${el.dataset[attr]}"]${amount}`;
+        }
+      }
+      return null;
+    }
+
+    function restoreFocus(key, fallback) {
+      const target = key && app.querySelector(key);
+      if (target && !target.disabled) target.focus();
+      else app.querySelector(fallback)?.focus();
+    }
+
+    function announce(message) {
+      announcer.textContent = "";
+      setTimeout(() => { announcer.textContent = message; }, 30);
+    }
 
     const randomBetween = (min, max) => min + Math.random() * (max - min);
     const money = value => `$${value.toFixed(2)}`;
@@ -255,7 +282,7 @@
       return { day, forecastTemp, forecastSky, prices, event, ad: 0, purchases: 0, upgradesCost: 0 };
     }
 
-    function resetGame() {
+    function resetGame(initial = false) {
       game = {
         day: 1,
         phase: "planning",
@@ -271,7 +298,7 @@
         lastResult: null,
         endReason: ""
       };
-      render();
+      render(!initial);
     }
 
     function possibleCups(recipe = game.recipe) {
@@ -294,10 +321,19 @@
 
     function starRating(taste) { return clamp(Math.round(taste * 5), 1, 5); }
 
-    function render() {
+    // Full view change: render, then move focus to the new view's heading.
+    function render(moveFocus = true) {
       if (game.phase === "planning") renderPlanning();
       else if (game.phase === "results") renderResults();
       else renderFinal();
+      if (moveFocus) app.querySelector("h2")?.focus();
+    }
+
+    // In-place refresh of the planning view that keeps keyboard focus where it was.
+    function refreshPlanning(fallback = "[data-action='serve']") {
+      const key = focusKey(document.activeElement);
+      renderPlanning();
+      restoreFocus(key, fallback);
     }
 
     function renderStatus() {
@@ -310,12 +346,14 @@
 
     function renderPlanning() {
       const day = game.current;
+      const adMax = Math.max(0, Math.min(10, Math.floor(game.cash)));
+      day.ad = Math.min(day.ad, adMax);
       const taste = tasteFor(day.forecastTemp);
       app.innerHTML = `${renderStatus()}
         <div class="columns">
           <div class="stack">
             <section class="card" aria-labelledby="forecast-title">
-              <h2 id="forecast-title">Today's outlook</h2>
+              <h2 id="forecast-title" tabindex="-1">Today's outlook</h2>
               <div class="weather-line"><span class="weather-icon" aria-hidden="true">${SKY_ICON[day.forecastSky]}</span>
                 <strong>${day.forecastTemp}°C · ${capitalize(day.forecastSky)}</strong>
                 <span class="muted">Real weather may shift by up to 4° and the sky can surprise you.</span>
@@ -374,8 +412,8 @@
             <section class="card" aria-labelledby="ad-title">
               <h2 id="ad-title">Get the word out</h2>
               <div class="slider-heading"><label for="advertising">Flyers &amp; buzz</label><output id="ad-output">${money(day.ad)}</output></div>
-              <input id="advertising" type="range" min="0" max="10" step="1" value="${day.ad}" aria-label="Advertising spend from 0 to 10 dollars">
-              <p class="hint">Each $1 adds about 6% demand. Rent is ${money(CONFIG.rent)} per day.</p>
+              <input id="advertising" type="range" min="0" max="${adMax}" step="1" value="${day.ad}" aria-label="Advertising spend from 0 to ${adMax} dollars" ${adMax === 0 ? "disabled" : ""}>
+              <p class="hint">Each $1 adds about 6% demand, up to $10 or the cash you have on hand. Rent is ${money(CONFIG.rent)} per day.</p>
             </section>
 
             <section class="card" aria-labelledby="upgrade-title">
@@ -420,7 +458,7 @@
       app.innerHTML = `${renderStatus()}
         <div class="results">
           <section class="card">
-            <div class="result-head"><h2>Day ${r.day} · the books are in</h2><span class="pill">${SKY_ICON[r.sky]} ${r.temp}°C · ${capitalize(r.sky)}</span></div>
+            <div class="result-head"><h2 tabindex="-1">Day ${r.day} · the books are in</h2><span class="pill">${SKY_ICON[r.sky]} ${r.temp}°C · ${capitalize(r.sky)}</span></div>
             <p class="muted">Forecast: ${r.forecastTemp}°C · ${capitalize(r.forecastSky)}${r.event ? ` · ${r.event.name}` : ""}</p>
             <div class="ledger" aria-label="Daily financial results">
               <div><span>Potential customers</span><strong>${r.demand}</strong></div>
@@ -442,7 +480,8 @@
 
     function renderChart() {
       const values = game.history;
-      const width = 760, height = 220, pad = 32;
+      // Size the viewBox to the container so axis labels stay readable on phones.
+      const width = Math.round(clamp(app.clientWidth - 40, 280, 760)), height = 220, pad = 32;
       const minValue = Math.min(0, ...values.map(point => point.cash));
       const maxValue = Math.max(10, ...values.map(point => point.cash));
       const x = index => pad + (values.length < 2 ? 0 : index * (width - 2 * pad) / (values.length - 1));
@@ -455,7 +494,8 @@
         <polyline points="${points}" fill="none" stroke="#61a849" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
         ${values.map((point, index) => `<circle cx="${x(index)}" cy="${y(point.cash)}" r="3.5" fill="#28744b"><title>Day ${point.day}: ${money(point.cash)}</title></circle>`).join("")}
         <text x="${pad}" y="${height - 5}">Day 0</text><text x="${width - pad}" y="${height - 5}" text-anchor="end">Day ${values[values.length - 1].day}</text>
-        <text x="${pad}" y="${Math.max(12, zeroY - 5)}">${money(maxValue)}</text>
+        <text x="${pad}" y="${y(maxValue) - 8}">${money(maxValue)}</text>
+        ${minValue < 0 ? `<text x="${pad}" y="${zeroY - 5}">$0.00</text>` : ""}
       </svg>`;
     }
 
@@ -464,7 +504,7 @@
       const score = Math.max(0, Math.round(game.cash * 10 + game.reputation * 100 + daysPlayed * 5));
       const headline = game.endReason === "bankruptcy" ? "The stand ran out of cash." : "That's a wrap on the season!";
       app.innerHTML = `<section class="card final-score">
-        <h2>${headline}</h2>
+        <h2 tabindex="-1">${headline}</h2>
         <p class="muted">You served ${daysPlayed} ${daysPlayed === 1 ? "day" : "days"} of the ${CONFIG.days}-day season.</p>
         <div class="score">${score.toLocaleString()} pts</div>
         <p>Final cash <strong>${money(game.cash)}</strong> · Reputation <strong>${Math.round(game.reputation * 100)}%</strong></p>
@@ -479,7 +519,9 @@
       game.cash = Math.round((game.cash - cost) * 100) / 100;
       game.supplies[key] += amount;
       game.current.purchases += cost;
-      renderPlanning();
+      refreshPlanning();
+      const unit = SUPPLY_INFO.find(item => item.key === key).unit;
+      announce(`Bought ${amount} ${unit} for ${money(cost)}. Cash ${money(game.cash)}.`);
     }
 
     function buyUpgrade(key) {
@@ -491,7 +533,8 @@
       if (isCooler) game.cooler = true;
       else game.sign = true;
       game.current.upgradesCost += cost;
-      renderPlanning();
+      refreshPlanning();
+      announce(`${isCooler ? "Cooler box" : "Painted sign"} installed. Cash ${money(game.cash)}.`);
     }
 
     function serveDay() {
@@ -514,7 +557,8 @@
       demand *= randomBetween(0.9, 1.1);
       demand = Math.max(0, demand);
       const available = possibleCups();
-      const sold = Math.min(Math.floor(demand), available);
+      const customers = Math.round(demand);
+      const sold = Math.min(customers, available);
       const pitchersUsed = Math.ceil(sold / 8);
       for (const key of ["lemons", "sugar", "ice"]) game.supplies[key] -= pitchersUsed * game.recipe[key];
       game.supplies.cups -= sold;
@@ -523,9 +567,9 @@
       const upgradeCost = d.upgradesCost;
       const profit = sales - CONFIG.rent - d.ad - stockCost - upgradeCost;
       game.cash = Math.round((game.cash + sales - CONFIG.rent - d.ad) * 100) / 100;
-      const turnedAway = demand > sold;
+      const turnedAway = customers > sold;
       game.reputation = clamp(
-        game.reputation + (taste - 0.55) * 0.1 - (turnedAway ? Math.min(CONFIG.turnedAwayPenalty, (demand - sold) / Math.max(1, demand) * CONFIG.turnedAwayPenalty) : 0),
+        game.reputation + (taste - 0.55) * 0.1 - (turnedAway ? (customers - sold) / Math.max(1, customers) * CONFIG.turnedAwayPenalty : 0),
         0, 1
       );
       if (game.cooler) game.supplies.ice = Math.ceil(game.supplies.ice / 2);
@@ -533,7 +577,7 @@
       game.supplies.lemons = Math.floor(game.supplies.lemons * 0.75);
       game.history.push({ day: game.day, cash: game.cash });
       const tips = [];
-      if (sold < demand) tips.push(`You could have sold more: supplies capped sales at ${sold} cups.`);
+      if (sold < customers) tips.push(`You could have sold more: supplies capped sales at ${sold} cups.`);
       if (actualSky === "rain") tips.push("Rain kept many passers-by away.");
       if (taste < 0.65) tips.push("The recipe missed the mark; try tuning the mix for the weather.");
       if (sold === 0) tips.push("No cups sold—check your recipe and stock before opening.");
@@ -542,11 +586,12 @@
       if (game.cash < 0) game.endReason = "bankruptcy";
       game.lastResult = {
         day: game.day, temp: actualTemp, sky: actualSky, forecastTemp: d.forecastTemp, forecastSky: d.forecastSky,
-        event: d.event, demand: Math.round(demand), sold, available, sales, ad: d.ad, stockCost, upgradeCost,
+        event: d.event, demand: customers, sold, available, sales, ad: d.ad, stockCost, upgradeCost,
         profit, taste, tip: tips.join(" "), ends
       };
       game.phase = "results";
       render();
+      announce(`Day ${game.lastResult.day}: sold ${sold} of ${customers} cups, day ${profit >= 0 ? "profit" : "loss"} ${money(Math.abs(profit))}. Cash ${money(game.cash)}.`);
     }
 
     app.addEventListener("input", event => {
@@ -567,7 +612,8 @@
       else if (button.dataset.upgrade) buyUpgrade(button.dataset.upgrade);
       else if (button.dataset.price) {
         game.price = clamp(Math.round((game.price + Number(button.dataset.price) * 0.05) * 100) / 100, 0.25, 4);
-        renderPlanning();
+        refreshPlanning();
+        announce(`Price ${money(game.price)} per cup.`);
       } else if (button.dataset.action === "serve") serveDay();
       else if (button.dataset.action === "continue") {
         if (game.lastResult.ends) {
@@ -582,7 +628,7 @@
       } else if (button.dataset.action === "restart") resetGame();
     });
 
-    resetGame();
+    resetGame(true);
   </script>
 </body>
 </html>
