@@ -220,8 +220,8 @@
       startingRecipe: { lemons: 4, sugar: 4, ice: 4 },
       cupsPerPitcher: 8,
       recipeMax: 8,
-      rent: 3,
-      basePrices: { lemons: 0.50, sugar: 0.15, ice: 0.06, cups: 0.05 },
+      rent: 5,
+      basePrices: { lemons: 0.70, sugar: 0.15, ice: 0.06, cups: 0.05 },
       marketMultiplier: [0.75, 1.35],
       priceRange: [0.25, 4],
       priceStep: 0.05,
@@ -238,9 +238,9 @@
       ],
       eventChance: 0.35,
       // demand = (baseDemand + max(0, temp - demandBaseTemp) * demandPerDegree) × multipliers
-      baseDemand: 20,
+      baseDemand: 16,
       demandBaseTemp: 12,
-      demandPerDegree: 1.6,
+      demandPerDegree: 1.2,
       demandNoise: [0.9, 1.1],
       reputationDemand: { base: 0.6, perPoint: 0.8 },  // × (base + reputation × perPoint)
       tasteDemand: { base: 0.4, perPoint: 0.8 },       // × (base + taste × perPoint)
