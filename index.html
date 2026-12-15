@@ -268,7 +268,14 @@
     const Sim = (() => {
       const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
       const round2 = value => Math.round(value * 100) / 100;
-      const clone = state => JSON.parse(JSON.stringify(state));
+      // Copy the parts actions change; history entries are never mutated, so the array copy is enough.
+      const clone = state => ({
+        ...state,
+        supplies: { ...state.supplies },
+        recipe: { ...state.recipe },
+        history: state.history.slice(),
+        current: { ...state.current, prices: { ...state.current.prices } }
+      });
       const between = (rng, min, max) => min + rng() * (max - min);
       const pick = (rng, list) => list[Math.floor(rng() * list.length)];
 
