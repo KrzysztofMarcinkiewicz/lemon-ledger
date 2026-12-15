@@ -157,6 +157,11 @@
     .final-score .score { margin: .35rem 0; color: var(--green); font-size: clamp(2.4rem, 8vw, 4.5rem); font-weight: 900; letter-spacing: -.06em; }
     .footer-note { padding: .9rem 0 .3rem; text-align: center; color: #47675d; font-size: .85rem; }
     h2[tabindex="-1"]:focus:not(:focus-visible) { outline: none; }
+    .help-button { position: relative; z-index: 1; margin-top: .75rem; padding: .45rem .8rem; font-size: .92rem; }
+    dialog { width: min(34rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); padding: 1.25rem; border: 0; border-radius: 18px; color: var(--ink); background: var(--paper); box-shadow: 0 12px 40px rgb(0 0 0 / 30%); }
+    dialog::backdrop { background: rgb(20 43 57 / 55%); }
+    dialog h2 { margin-top: 0; }
+    dialog li { margin-bottom: .45rem; }
     .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
     @media (max-width: 720px) {
@@ -198,11 +203,26 @@
     <header class="awning">
       <h1>🍋 Lemon Ledger</h1>
       <p>A little stand. A whole lot of sunshine math.</p>
+      <button type="button" class="help-button" id="help-open" aria-haspopup="dialog">❓ How to play</button>
     </header>
     <div id="app"></div>
     <p id="announcer" class="sr-only" aria-live="polite"></p>
     <footer class="footer-note">Made for sunny days, shrewd pricing, and the occasional soggy forecast.</footer>
   </main>
+
+  <dialog id="help" aria-labelledby="help-title">
+    <h2 id="help-title">How to play</h2>
+    <p>Run your lemonade stand for <strong id="help-days">30</strong> days. Each day:</p>
+    <ol>
+      <li><strong>Read the outlook.</strong> Hot, sunny days bring crowds; rain keeps them home. The forecast can be off by a few degrees.</li>
+      <li><strong>Buy supplies.</strong> Prices change daily. Lemons rot overnight and ice melts unless you own a cooler box.</li>
+      <li><strong>Mix your recipe.</strong> One pitcher makes 8 cups. Hotter days need more ice; the stars preview the taste.</li>
+      <li><strong>Set your price and flyers.</strong> Cheap cups sell more but earn less. Flyers bring extra customers.</li>
+      <li><strong>Open the stand</strong> and read the day's books. Rent is due every day.</li>
+    </ol>
+    <p>Good lemonade builds reputation; running out of cups while customers wait costs it. If your cash drops below zero, the stand closes. Your score counts final cash, reputation and days served.</p>
+    <form method="dialog"><button type="submit" class="primary">Got it</button></form>
+  </dialog>
 
   <!--
     Simulation core: pure functions with no DOM access. Randomness comes in through an
@@ -759,6 +779,11 @@
         render();
       } else if (button.dataset.action === "restart") resetGame();
     });
+
+    const help = document.querySelector("#help");
+    document.querySelector("#help-days").textContent = CONFIG.days;
+    document.querySelector("#help-open").addEventListener("click", () => help.showModal());
+    help.addEventListener("click", event => { if (event.target === help) help.close(); }); // click on backdrop
 
     resetGame(true);
   </script>
