@@ -39,6 +39,16 @@ The numbers below are the defaults in `CONFIG`.
 - `<script id="sim-core">`: the `CONFIG` balance block (every tunable number), followed by `Sim`, a set of pure functions (no DOM access) for taste, demand, buying and serving a day. Randomness is passed in as an `rng()` argument.
 - The UI script below it renders the screens and calls `Sim`.
 
+## Windows desktop app
+
+`desktop/build.ps1` builds `dist/LemonLedger.exe`, a ~50 KB launcher with `index.html` embedded. It needs nothing but Windows: it compiles with the C# compiler that ships with .NET Framework 4.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1
+```
+
+When run, the exe writes the game to `%LOCALAPPDATA%\LemonLedger\index.html` and opens it in an app window (no tabs or address bar) using Edge, Chrome or Brave, with its own profile folder there so the best score persists. Without one of those browsers it opens the file in the default browser. Rebuild after changing `index.html`; `dist/` is not committed.
+
 ## Balance simulation
 
 `tests/simulate.js` loads the `sim-core` block straight from `index.html` and plays thousands of seeded 30-day games with four strategies: random, always-cheap, always-ideal-recipe and greedy. It needs only Node.js (no `npm install`):

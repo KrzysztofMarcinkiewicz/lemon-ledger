@@ -8,6 +8,7 @@ A lemonade-stand simulator shipped as a single `index.html`, published with GitH
 - **Keep constants in one config block.** Every balance number lives in `CONFIG` at the top of `<script id="sim-core">`. Don't put magic numbers in the formulas or the UI; read them from `CONFIG`.
 - **Keep `sim-core` pure.** The `Sim` functions take state, `rng` and `config`, return new state, and never touch the DOM or `localStorage`. All randomness goes through the `rng` argument: only `Sim.makeRng()` with no seed may fall back to `Math.random`. The UI script does rendering and storage only. `tests/simulate.js` evaluates the `sim-core` block on its own, so it must not reference anything defined in the UI script.
 - **Run `node tests/simulate.js` after changing balance** (anything in `CONFIG` or the `Sim` formulas). All checks must PASS. Report the before/after numbers in the commit message.
+- The Windows exe (`desktop/`) only wraps `index.html`; never move game logic into it. Rebuild with `desktop/build.ps1` and keep `dist/` out of git.
 - Dev-only tools (Playwright and similar) stay outside the repo or in ignored folders. Never add them to the shipped game, and don't commit `node_modules/` or `package.json` for them.
 
 ## Checks before committing
