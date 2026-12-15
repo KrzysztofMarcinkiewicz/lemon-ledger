@@ -221,6 +221,7 @@
       <li><strong>Open the stand</strong> and read the day's books. Rent is due every day.</li>
     </ol>
     <p>Good lemonade builds reputation; running out of cups while customers wait costs it. If your cash drops below zero, the stand closes. Your score counts final cash, reputation and days served.</p>
+    <p class="muted">Tip: add <code>#seed=123</code> to the address to replay the same weather and prices.</p>
     <form method="dialog"><button type="submit" class="primary">Got it</button></form>
   </dialog>
 
@@ -480,7 +481,8 @@
     ];
     const app = document.querySelector("#app");
     const announcer = document.querySelector("#announcer");
-    const rng = Sim.makeRng();
+    let seed = null; // set from #seed=N in the URL; null means a fresh random game
+    let rng = Sim.makeRng();
     const BEST_KEY = "lemon-ledger:best-score";
 
     // Best score survives reloads. Storage can be blocked (private mode, file:// policies), so never let it break the game.
@@ -527,7 +529,15 @@
       setTimeout(() => { announcer.textContent = message; }, 30);
     }
 
+    // #seed=123 (digits only) makes weather, prices, events and demand noise reproducible.
+    function seedFromHash() {
+      const match = location.hash.match(/(?:^#|&)seed=(\d{1,10})(?:&|$)/);
+      return match ? Number(match[1]) >>> 0 : null;
+    }
+
     function resetGame(initial = false) {
+      seed = seedFromHash();
+      rng = Sim.makeRng(seed);
       game = { ...Sim.newGame(rng), phase: "planning", lastResult: null };
       render(!initial);
     }
@@ -552,6 +562,7 @@
         <span class="pill">📅 Day ${game.day} / ${CONFIG.days}</span>
         <span class="pill">💵 Cash ${money(game.cash)}</span>
         <span class="pill">⭐ Reputation ${Math.round(game.reputation * 100)}%</span>
+        ${seed === null ? "" : `<span class="pill" title="Same seed, same weather and prices">🎲 Seed ${seed}</span>`}
       </div>`;
     }
 
@@ -722,7 +733,7 @@
       const headline = game.endReason === "bankruptcy" ? "The stand ran out of cash." : "That's a wrap on the season!";
       app.innerHTML = `<section class="card final-score">
         <h2 tabindex="-1">${headline}</h2>
-        <p class="muted">You served ${daysPlayed} ${daysPlayed === 1 ? "day" : "days"} of the ${CONFIG.days}-day season.</p>
+        <p class="muted">You served ${daysPlayed} ${daysPlayed === 1 ? "day" : "days"} of the ${CONFIG.days}-day season${seed === null ? "" : ` · seed ${seed}`}.</p>
         <div class="score">${score.toLocaleString()} pts</div>
         <p class="best">${isNew ? "🏆 New best score!" : `Best score: ${best.toLocaleString()} pts`}</p>
         <p>Final cash <strong>${money(game.cash)}</strong> · Reputation <strong>${Math.round(game.reputation * 100)}%</strong></p>
@@ -784,6 +795,7 @@
     document.querySelector("#help-days").textContent = CONFIG.days;
     document.querySelector("#help-open").addEventListener("click", () => help.showModal());
     help.addEventListener("click", event => { if (event.target === help) help.close(); }); // click on backdrop
+    window.addEventListener("hashchange", () => resetGame());
 
     resetGame(true);
   </script>
