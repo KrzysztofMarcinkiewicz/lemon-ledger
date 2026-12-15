@@ -153,6 +153,7 @@
     .chart { display: block; width: 100%; min-height: 180px; }
     .chart text { fill: var(--muted); font: 11px system-ui, sans-serif; }
     .final-score { text-align: center; padding: 1.5rem; }
+    .final-score .best { margin: 0 0 .6rem; font-weight: 800; }
     .final-score .score { margin: .35rem 0; color: var(--green); font-size: clamp(2.4rem, 8vw, 4.5rem); font-weight: 900; letter-spacing: -.06em; }
     .footer-note { padding: .9rem 0 .3rem; text-align: center; color: #47675d; font-size: .85rem; }
     h2[tabindex="-1"]:focus:not(:focus-visible) { outline: none; }
@@ -460,6 +461,20 @@
     const app = document.querySelector("#app");
     const announcer = document.querySelector("#announcer");
     const rng = Sim.makeRng();
+    const BEST_KEY = "lemon-ledger:best-score";
+
+    // Best score survives reloads. Storage can be blocked (private mode, file:// policies), so never let it break the game.
+    function loadBest() {
+      try { return Number(localStorage.getItem(BEST_KEY)) || 0; } catch { return 0; }
+    }
+
+    function recordBest(score) {
+      const previous = loadBest();
+      if (score > previous) {
+        try { localStorage.setItem(BEST_KEY, String(score)); } catch { /* storage unavailable: keep playing */ }
+      }
+      return { best: Math.max(score, previous), isNew: score > previous };
+    }
     let game;
 
     const money = value => `$${value.toFixed(2)}`;
@@ -683,11 +698,13 @@
     function renderFinal() {
       const daysPlayed = game.history[game.history.length - 1].day;
       const score = Sim.score(game);
+      const { best, isNew } = game.best;
       const headline = game.endReason === "bankruptcy" ? "The stand ran out of cash." : "That's a wrap on the season!";
       app.innerHTML = `<section class="card final-score">
         <h2 tabindex="-1">${headline}</h2>
         <p class="muted">You served ${daysPlayed} ${daysPlayed === 1 ? "day" : "days"} of the ${CONFIG.days}-day season.</p>
         <div class="score">${score.toLocaleString()} pts</div>
+        <p class="best">${isNew ? "🏆 New best score!" : `Best score: ${best.toLocaleString()} pts`}</p>
         <p>Final cash <strong>${money(game.cash)}</strong> · Reputation <strong>${Math.round(game.reputation * 100)}%</strong></p>
         <div class="chart-wrap">${renderChart()}</div>
         <button type="button" class="primary" data-action="restart">Play again</button>
@@ -737,7 +754,7 @@
       } else if (button.dataset.action === "serve") serve();
       else if (button.dataset.action === "continue") {
         game = game.lastResult.ends
-          ? { ...game, phase: "final" }
+          ? { ...game, phase: "final", best: recordBest(Sim.score(game)) }
           : { ...Sim.nextDay(game, rng), phase: "planning" };
         render();
       } else if (button.dataset.action === "restart") resetGame();
