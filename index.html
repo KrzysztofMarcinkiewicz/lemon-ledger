@@ -203,17 +203,33 @@
     <footer class="footer-note">Made for sunny days, shrewd pricing, and the occasional soggy forecast.</footer>
   </main>
 
-  <script>
+  <!--
+    Simulation core: pure functions with no DOM access. Randomness comes in through an
+    rng() argument so runs can be reproduced. tests/simulate.js loads this block as-is.
+  -->
+  <script id="sim-core">
     "use strict";
-    // Tune the whole market here: prices, season length, rent, and events.
+    // ===== Balance config: every tunable number lives here. =====
+    // After changing anything in CONFIG, run `node tests/simulate.js` and check the report.
     const CONFIG = {
       days: 30,
       startingCash: 20,
       startingReputation: 0.5,
       startingPrice: 1,
+      startingSupplies: { lemons: 20, sugar: 40, ice: 40, cups: 80 },
+      startingRecipe: { lemons: 4, sugar: 4, ice: 4 },
+      cupsPerPitcher: 8,
+      recipeMax: 8,
       rent: 3,
       basePrices: { lemons: 0.50, sugar: 0.15, ice: 0.06, cups: 0.05 },
       marketMultiplier: [0.75, 1.35],
+      priceRange: [0.25, 4],
+      priceStep: 0.05,
+      forecastTempRange: [14, 35],
+      forecastError: 4,
+      actualTempRange: [10, 39],
+      skyChangeChance: 0.15,
+      skyDemand: { sunny: 1, cloudy: 0.8, rain: 0.35 },
       events: [
         { name: "Street festival", detail: "Festival crowds are in town", multiplier: 1.5 },
         { name: "Road works", detail: "Road works are blocking the usual foot traffic", multiplier: 0.6 },
@@ -221,15 +237,212 @@
         { name: "School out early", detail: "School lets out early; thirsty students are on the move", multiplier: 1.3 }
       ],
       eventChance: 0.35,
-      skyChangeChance: 0.15,
+      // demand = (baseDemand + max(0, temp - demandBaseTemp) * demandPerDegree) × multipliers
+      baseDemand: 20,
+      demandBaseTemp: 12,
+      demandPerDegree: 1.6,
+      demandNoise: [0.9, 1.1],
+      reputationDemand: { base: 0.6, perPoint: 0.8 },  // × (base + reputation × perPoint)
+      tasteDemand: { base: 0.4, perPoint: 0.8 },       // × (base + taste × perPoint)
+      referencePrice: { base: 0.5, perDegree: 0.025 }, // fair price rises with heat
+      priceElasticity: 1.8,                            // × min(maxPriceBoost, (reference / price) ^ elasticity)
+      maxPriceBoost: 1.6,
+      idealRecipe: { lemons: 4, sugar: 4 },
+      idealIce: { baseTemp: 12, degreesPerCube: 3, max: 8 },
+      tastePenalty: { lemonSugar: 0.09, ice: 0.04 },
+      reputationTaste: { target: 0.55, rate: 0.1 },    // rep += (taste - target) × rate
+      turnedAwayPenalty: 0.15,                         // rep -= share turned away × penalty
       advertisingPerDollar: 0.06,
+      maxAdvertising: 10,
       coolerCost: 25,
+      coolerIceKept: 0.5,
       signCost: 30,
       upgradeSignDemand: 1.15,
-      turnedAwayPenalty: 0.15
+      lemonSpoilage: 0.25,
+      score: { perDollar: 10, perReputation: 100, perDay: 5 }
     };
 
     const SKY = ["sunny", "cloudy", "rain"];
+    const RECIPE_KEYS = ["lemons", "sugar", "ice"];
+
+    const Sim = (() => {
+      const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+      const round2 = value => Math.round(value * 100) / 100;
+      const clone = state => JSON.parse(JSON.stringify(state));
+      const between = (rng, min, max) => min + rng() * (max - min);
+      const pick = (rng, list) => list[Math.floor(rng() * list.length)];
+
+      // Deterministic PRNG (mulberry32). With no seed, falls back to Math.random.
+      function makeRng(seed) {
+        if (seed === undefined || seed === null) return Math.random;
+        let a = seed >>> 0;
+        return () => {
+          a = (a + 0x6D2B79F5) | 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      function makeDay(day, rng, config = CONFIG) {
+        const forecastSky = pick(rng, SKY);
+        const forecastTemp = Math.round(between(rng, ...config.forecastTempRange));
+        const prices = Object.fromEntries(Object.entries(config.basePrices).map(([key, base]) => [
+          key, round2(base * between(rng, ...config.marketMultiplier))
+        ]));
+        const event = rng() < config.eventChance ? pick(rng, config.events) : null;
+        return { day, forecastTemp, forecastSky, prices, event, ad: 0, purchases: 0, upgradesCost: 0 };
+      }
+
+      function newGame(rng, config = CONFIG) {
+        return {
+          day: 1,
+          cash: config.startingCash,
+          reputation: config.startingReputation,
+          supplies: { ...config.startingSupplies },
+          recipe: { ...config.startingRecipe },
+          price: config.startingPrice,
+          cooler: false,
+          sign: false,
+          history: [{ day: 0, cash: config.startingCash }],
+          current: makeDay(1, rng, config),
+          endReason: ""
+        };
+      }
+
+      function possibleCups(supplies, recipe, config = CONFIG) {
+        const pitchers = RECIPE_KEYS.reduce((max, key) =>
+          recipe[key] === 0 ? max : Math.min(max, Math.floor(supplies[key] / recipe[key])), Infinity);
+        const cups = Number.isFinite(pitchers) ? pitchers * config.cupsPerPitcher : supplies.cups;
+        return Math.max(0, Math.min(supplies.cups, cups));
+      }
+
+      function idealIce(temp, config = CONFIG) {
+        const { baseTemp, degreesPerCube, max } = config.idealIce;
+        return clamp((temp - baseTemp) / degreesPerCube, 0, max);
+      }
+
+      function tasteFor(temp, recipe, config = CONFIG) {
+        const miss = Math.abs(recipe.lemons - config.idealRecipe.lemons) + Math.abs(recipe.sugar - config.idealRecipe.sugar);
+        return clamp(1 - config.tastePenalty.lemonSugar * miss
+          - config.tastePenalty.ice * Math.abs(recipe.ice - idealIce(temp, config)), 0.05, 1);
+      }
+
+      const starRating = taste => clamp(Math.round(taste * 5), 1, 5);
+      const referencePrice = (temp, config = CONFIG) => config.referencePrice.base + config.referencePrice.perDegree * temp;
+
+      // Expected customers before random noise.
+      function expectedDemand({ temp, sky, event, reputation, sign, ad, price, taste }, config = CONFIG) {
+        let demand = config.baseDemand + Math.max(0, temp - config.demandBaseTemp) * config.demandPerDegree;
+        demand *= config.skyDemand[sky];
+        demand *= event ? event.multiplier : 1;
+        demand *= config.reputationDemand.base + reputation * config.reputationDemand.perPoint;
+        demand *= sign ? config.upgradeSignDemand : 1;
+        demand *= 1 + ad * config.advertisingPerDollar;
+        demand *= Math.min(config.maxPriceBoost, (referencePrice(temp, config) / price) ** config.priceElasticity);
+        demand *= config.tasteDemand.base + config.tasteDemand.perPoint * taste;
+        return Math.max(0, demand);
+      }
+
+      const maxAdvertising = (state, config = CONFIG) => Math.max(0, Math.min(config.maxAdvertising, Math.floor(state.cash)));
+
+      // Each action returns a new state, or null if it is not allowed.
+      function buySupply(state, key, amount, config = CONFIG) {
+        const cost = state.current.prices[key] * amount;
+        if (state.cash + 1e-9 < cost) return null;
+        const next = clone(state);
+        next.cash = round2(next.cash - cost);
+        next.supplies[key] += amount;
+        next.current.purchases += cost;
+        next.current.ad = Math.min(next.current.ad, maxAdvertising(next, config));
+        return next;
+      }
+
+      function buyUpgrade(state, key, config = CONFIG) {
+        const cost = key === "cooler" ? config.coolerCost : config.signCost;
+        if (state[key] || state.cash < cost) return null;
+        const next = clone(state);
+        next.cash = round2(next.cash - cost);
+        next[key] = true;
+        next.current.upgradesCost += cost;
+        next.current.ad = Math.min(next.current.ad, maxAdvertising(next, config));
+        return next;
+      }
+
+      function setPrice(state, price, config = CONFIG) {
+        return { ...state, price: clamp(round2(price), ...config.priceRange) };
+      }
+
+      function setRecipe(state, recipe, config = CONFIG) {
+        const next = { ...state.recipe, ...recipe };
+        for (const key of RECIPE_KEYS) next[key] = clamp(Math.round(next[key]), 0, config.recipeMax);
+        return { ...state, recipe: next };
+      }
+
+      function setAdvertising(state, ad, config = CONFIG) {
+        return { ...state, current: { ...state.current, ad: clamp(Math.round(ad), 0, maxAdvertising(state, config)) } };
+      }
+
+      // Open the stand for the current day. Returns { state, result }.
+      function serveDay(state, rng, config = CONFIG) {
+        const next = clone(state);
+        const d = next.current;
+        const temp = Math.round(clamp(d.forecastTemp + Math.round(between(rng, -config.forecastError, config.forecastError)), ...config.actualTempRange));
+        const sky = rng() < config.skyChangeChance ? pick(rng, SKY.filter(s => s !== d.forecastSky)) : d.forecastSky;
+        const taste = tasteFor(temp, next.recipe, config);
+        const demand = expectedDemand({
+          temp, sky, event: d.event, reputation: next.reputation, sign: next.sign, ad: d.ad, price: next.price, taste
+        }, config) * between(rng, ...config.demandNoise);
+        const customers = Math.round(demand);
+        const available = possibleCups(next.supplies, next.recipe, config);
+        const sold = Math.min(customers, available);
+        const pitchers = Math.ceil(sold / config.cupsPerPitcher);
+        for (const key of RECIPE_KEYS) next.supplies[key] -= pitchers * next.recipe[key];
+        next.supplies.cups -= sold;
+        const sales = round2(sold * next.price);
+        const profit = round2(sales - config.rent - d.ad - d.purchases - d.upgradesCost);
+        next.cash = round2(next.cash + sales - config.rent - d.ad);
+        const turnedAway = customers > sold ? (customers - sold) / Math.max(1, customers) : 0;
+        next.reputation = clamp(next.reputation
+          + (taste - config.reputationTaste.target) * config.reputationTaste.rate
+          - turnedAway * config.turnedAwayPenalty, 0, 1);
+        next.supplies.ice = next.cooler ? Math.ceil(next.supplies.ice * config.coolerIceKept) : 0;
+        next.supplies.lemons = Math.floor(next.supplies.lemons * (1 - config.lemonSpoilage));
+        next.history.push({ day: next.day, cash: next.cash });
+        const ends = next.cash < 0 || next.day >= config.days;
+        if (next.cash < 0) next.endReason = "bankruptcy";
+        else if (ends) next.endReason = "season";
+        return {
+          state: next,
+          result: {
+            day: next.day, temp, sky, forecastTemp: d.forecastTemp, forecastSky: d.forecastSky, event: d.event,
+            demand: customers, sold, available, sales, rent: config.rent, ad: d.ad,
+            stockCost: d.purchases, upgradeCost: d.upgradesCost, profit, taste, ends
+          }
+        };
+      }
+
+      function nextDay(state, rng, config = CONFIG) {
+        return { ...state, day: state.day + 1, current: makeDay(state.day + 1, rng, config) };
+      }
+
+      function score(state, config = CONFIG) {
+        const daysPlayed = state.history[state.history.length - 1].day;
+        const { perDollar, perReputation, perDay } = config.score;
+        return Math.max(0, Math.round(state.cash * perDollar + state.reputation * perReputation + daysPlayed * perDay));
+      }
+
+      return {
+        clamp, makeRng, makeDay, newGame, possibleCups, idealIce, tasteFor, starRating, referencePrice,
+        expectedDemand, maxAdvertising, buySupply, buyUpgrade, setPrice, setRecipe, setAdvertising,
+        serveDay, nextDay, score
+      };
+    })();
+  </script>
+
+  <!-- User interface: rendering and event handling. All game rules come from Sim above. -->
+  <script>
+    "use strict";
     const SKY_ICON = { sunny: "☀️", cloudy: "⛅", rain: "🌧️" };
     const SUPPLY_INFO = [
       { key: "lemons", name: "Lemons", unit: "lemons", buttons: [5, 20] },
@@ -239,7 +452,14 @@
     ];
     const app = document.querySelector("#app");
     const announcer = document.querySelector("#announcer");
+    const rng = Sim.makeRng();
     let game;
+
+    const money = value => `$${value.toFixed(2)}`;
+    const capitalize = word => word[0].toUpperCase() + word.slice(1);
+    const stars = count => "★".repeat(count) + "☆".repeat(5 - count);
+    const possibleCups = () => Sim.possibleCups(game.supplies, game.recipe);
+    const tasteToday = temp => Sim.tasteFor(temp, game.recipe);
 
     // Re-rendering replaces the DOM, so remember which control had focus and put it back.
     function focusKey(el) {
@@ -265,61 +485,10 @@
       setTimeout(() => { announcer.textContent = message; }, 30);
     }
 
-    const randomBetween = (min, max) => min + Math.random() * (max - min);
-    const money = value => `$${value.toFixed(2)}`;
-    const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
-    const rounded = value => Math.round(value);
-
-    function makeDay(day) {
-      const forecastSky = SKY[Math.floor(Math.random() * SKY.length)];
-      const forecastTemp = rounded(randomBetween(14, 35));
-      const prices = Object.fromEntries(Object.entries(CONFIG.basePrices).map(([key, base]) => [
-        key, Math.round(base * randomBetween(...CONFIG.marketMultiplier) * 100) / 100
-      ]));
-      const event = Math.random() < CONFIG.eventChance
-        ? CONFIG.events[Math.floor(Math.random() * CONFIG.events.length)]
-        : null;
-      return { day, forecastTemp, forecastSky, prices, event, ad: 0, purchases: 0, upgradesCost: 0 };
-    }
-
     function resetGame(initial = false) {
-      game = {
-        day: 1,
-        phase: "planning",
-        cash: CONFIG.startingCash,
-        reputation: CONFIG.startingReputation,
-        supplies: { lemons: 20, sugar: 40, ice: 40, cups: 80 },
-        recipe: { lemons: 4, sugar: 4, ice: 4 },
-        price: CONFIG.startingPrice,
-        cooler: false,
-        sign: false,
-        history: [{ day: 0, cash: CONFIG.startingCash }],
-        current: makeDay(1),
-        lastResult: null,
-        endReason: ""
-      };
+      game = { ...Sim.newGame(rng), phase: "planning", lastResult: null };
       render(!initial);
     }
-
-    function possibleCups(recipe = game.recipe) {
-      const pitchers = ["lemons", "sugar", "ice"].reduce((max, key) => {
-        const amount = recipe[key];
-        return amount === 0 ? max : Math.min(max, Math.floor(game.supplies[key] / amount));
-      }, Infinity);
-      return Math.max(0, Math.min(game.supplies.cups, Number.isFinite(pitchers) ? pitchers * 8 : game.supplies.cups));
-    }
-
-    function idealIce(temp) { return clamp((temp - 12) / 3, 0, 8); }
-
-    function tasteFor(temp, recipe = game.recipe) {
-      return clamp(
-        1 - 0.09 * (Math.abs(recipe.lemons - 4) + Math.abs(recipe.sugar - 4))
-          - 0.04 * Math.abs(recipe.ice - idealIce(temp)),
-        0.05, 1
-      );
-    }
-
-    function starRating(taste) { return clamp(Math.round(taste * 5), 1, 5); }
 
     // Full view change: render, then move focus to the new view's heading.
     function render(moveFocus = true) {
@@ -346,9 +515,9 @@
 
     function renderPlanning() {
       const day = game.current;
-      const adMax = Math.max(0, Math.min(10, Math.floor(game.cash)));
-      day.ad = Math.min(day.ad, adMax);
-      const taste = tasteFor(day.forecastTemp);
+      const adMax = Sim.maxAdvertising(game);
+      const taste = Sim.starRating(tasteToday(day.forecastTemp));
+      const [minPrice, maxPrice] = CONFIG.priceRange;
       app.innerHTML = `${renderStatus()}
         <div class="columns">
           <div class="stack">
@@ -356,7 +525,7 @@
               <h2 id="forecast-title" tabindex="-1">Today's outlook</h2>
               <div class="weather-line"><span class="weather-icon" aria-hidden="true">${SKY_ICON[day.forecastSky]}</span>
                 <strong>${day.forecastTemp}°C · ${capitalize(day.forecastSky)}</strong>
-                <span class="muted">Real weather may shift by up to 4° and the sky can surprise you.</span>
+                <span class="muted">Real weather may shift by up to ${CONFIG.forecastError}° and the sky can surprise you.</span>
               </div>
               ${day.event ? `<div class="event">🎪 ${day.event.detail} <span class="muted">(demand ×${day.event.multiplier})</span></div>` : `<p class="hint">No street event expected today.</p>`}
             </section>
@@ -378,7 +547,7 @@
 
             <section class="card" aria-labelledby="recipe-title">
               <h2 id="recipe-title">Mix your recipe</h2>
-              <p class="hint">Each pitcher makes 8 cups. Stars estimate today's taste from the forecast.</p>
+              <p class="hint">Each pitcher makes ${CONFIG.cupsPerPitcher} cups. Stars estimate today's taste from the forecast.</p>
               <div class="recipe-grid">
                 ${[
                   ["lemons", "🍋 Lemons"],
@@ -386,11 +555,11 @@
                   ["ice", "🧊 Ice"]
                 ].map(([key, label]) => `<div class="recipe-control">
                   <label for="recipe-${key}">${label} <output id="out-${key}">${game.recipe[key]}</output></label>
-                  <input id="recipe-${key}" type="range" min="0" max="8" step="1" value="${game.recipe[key]}" data-recipe="${key}" aria-label="${label} per pitcher">
+                  <input id="recipe-${key}" type="range" min="0" max="${CONFIG.recipeMax}" step="1" value="${game.recipe[key]}" data-recipe="${key}" aria-label="${label} per pitcher">
                 </div>`).join("")}
               </div>
               <div class="divider"></div>
-              <div class="slider-heading"><span>Expected taste</span><span id="taste-stars" class="stars" aria-label="${starRating(taste)} out of 5 stars">${"★".repeat(starRating(taste))}${"☆".repeat(5 - starRating(taste))}</span></div>
+              <div class="slider-heading"><span>Expected taste</span><span id="taste-stars" class="stars" aria-label="${taste} out of 5 stars">${stars(taste)}</span></div>
               <p id="taste-copy" class="hint">A balanced pitcher earns happy regulars.</p>
             </section>
           </div>
@@ -403,8 +572,8 @@
                 <strong id="chalk-price">${money(game.price)}</strong>
               </div></div>
               <div class="price-controls">
-                <button type="button" data-price="-1" aria-label="Lower price by 5 cents" ${game.price <= 0.25 ? "disabled" : ""}>− $0.05</button>
-                <button type="button" data-price="1" aria-label="Raise price by 5 cents" ${game.price >= 4 ? "disabled" : ""}>+ $0.05</button>
+                <button type="button" data-price="-1" aria-label="Lower price by 5 cents" ${game.price <= minPrice ? "disabled" : ""}>− $0.05</button>
+                <button type="button" data-price="1" aria-label="Raise price by 5 cents" ${game.price >= maxPrice ? "disabled" : ""}>+ $0.05</button>
               </div>
               <p class="hint">The reference price shifts with the temperature. A premium price can mean fewer customers.</p>
             </section>
@@ -413,7 +582,7 @@
               <h2 id="ad-title">Get the word out</h2>
               <div class="slider-heading"><label for="advertising">Flyers &amp; buzz</label><output id="ad-output">${money(day.ad)}</output></div>
               <input id="advertising" type="range" min="0" max="${adMax}" step="1" value="${day.ad}" aria-label="Advertising spend from 0 to ${adMax} dollars" ${adMax === 0 ? "disabled" : ""}>
-              <p class="hint">Each $1 adds about 6% demand, up to $10 or the cash you have on hand. Rent is ${money(CONFIG.rent)} per day.</p>
+              <p class="hint">Each $1 adds about ${Math.round(CONFIG.advertisingPerDollar * 100)}% demand, up to ${money(CONFIG.maxAdvertising)} or the cash you have on hand. Rent is ${money(CONFIG.rent)} per day.</p>
             </section>
 
             <section class="card" aria-labelledby="upgrade-title">
@@ -429,28 +598,33 @@
       updateLive();
     }
 
-    function capitalize(word) { return word[0].toUpperCase() + word.slice(1); }
-
     function updateLive() {
       for (const key of ["lemons", "sugar", "ice"]) {
         const output = document.querySelector(`#out-${key}`);
         if (output) output.value = game.recipe[key];
       }
-      const stars = starRating(tasteFor(game.current.forecastTemp));
+      const rating = Sim.starRating(tasteToday(game.current.forecastTemp));
       const starNode = document.querySelector("#taste-stars");
       if (starNode) {
-        starNode.textContent = "★".repeat(stars) + "☆".repeat(5 - stars);
-        starNode.setAttribute("aria-label", `${stars} out of 5 stars`);
+        starNode.textContent = stars(rating);
+        starNode.setAttribute("aria-label", `${rating} out of 5 stars`);
       }
       const copy = document.querySelector("#taste-copy");
-      if (copy) copy.textContent = stars >= 4 ? "A delicious forecast—customers should love this mix." : stars <= 2 ? "This recipe may leave customers disappointed." : "A balanced pitcher earns happy regulars.";
+      if (copy) copy.textContent = rating >= 4 ? "A delicious forecast—customers should love this mix." : rating <= 2 ? "This recipe may leave customers disappointed." : "A balanced pitcher earns happy regulars.";
       const cups = document.querySelector("#stock-title .muted");
       if (cups) cups.textContent = `· ${possibleCups()} cups possible`;
-      const ad = document.querySelector("#advertising");
-      if (ad) {
-        game.current.ad = Number(ad.value);
-        document.querySelector("#ad-output").textContent = money(game.current.ad);
-      }
+      const ad = document.querySelector("#ad-output");
+      if (ad) ad.textContent = money(game.current.ad);
+    }
+
+    function tipsFor(r) {
+      const tips = [];
+      if (r.sold < r.demand) tips.push(`You could have sold more: supplies capped sales at ${r.sold} cups.`);
+      if (r.sky === "rain") tips.push("Rain kept many passers-by away.");
+      if (r.taste < 0.65) tips.push("The recipe missed the mark; try tuning the mix for the weather.");
+      if (r.sold === 0) tips.push("No cups sold—check your recipe and stock before opening.");
+      if (tips.length === 0) tips.push("A well-stocked stand and a tasty mix made the most of today's crowd.");
+      return tips.join(" ");
     }
 
     function renderResults() {
@@ -464,14 +638,14 @@
               <div><span>Potential customers</span><strong>${r.demand}</strong></div>
               <div><span>Cups sold</span><strong>${r.sold} / ${r.available}</strong></div>
               <div><span>Sales</span><strong>+${money(r.sales)}</strong></div>
-              <div><span>Rent</span><strong>−${money(CONFIG.rent)}</strong></div>
+              <div><span>Rent</span><strong>−${money(r.rent)}</strong></div>
               <div><span>Advertising</span><strong>−${money(r.ad)}</strong></div>
               <div><span>Supplies &amp; upgrades</span><strong>−${money(r.stockCost + r.upgradeCost)}</strong></div>
               <div class="total"><span>Day ${r.profit >= 0 ? "profit" : "loss"}</span><strong>${r.profit < 0 ? "−" : "+"}${money(Math.abs(r.profit))}</strong></div>
             </div>
           </section>
-          <section class="card"><h2>What went right (or sideways)</h2><div class="tip">${r.tip}</div>
-            <p class="hint">Taste: ${"★".repeat(starRating(r.taste))}${"☆".repeat(5 - starRating(r.taste))} · Reputation now ${Math.round(game.reputation * 100)}%</p>
+          <section class="card"><h2>What went right (or sideways)</h2><div class="tip">${tipsFor(r)}</div>
+            <p class="hint">Taste: ${stars(Sim.starRating(r.taste))} · Reputation now ${Math.round(game.reputation * 100)}%</p>
           </section>
           <section class="card chart-wrap"><h2>Cash by day</h2>${renderChart()}</section>
           <button type="button" class="primary" data-action="continue">${r.ends ? "See your final score" : `Plan Day ${game.day + 1}`}</button>
@@ -481,7 +655,7 @@
     function renderChart() {
       const values = game.history;
       // Size the viewBox to the container so axis labels stay readable on phones.
-      const width = Math.round(clamp(app.clientWidth - 40, 280, 760)), height = 220, pad = 32;
+      const width = Math.round(Sim.clamp(app.clientWidth - 40, 280, 760)), height = 220, pad = 32;
       const minValue = Math.min(0, ...values.map(point => point.cash));
       const maxValue = Math.max(10, ...values.map(point => point.cash));
       const x = index => pad + (values.length < 2 ? 0 : index * (width - 2 * pad) / (values.length - 1));
@@ -501,7 +675,7 @@
 
     function renderFinal() {
       const daysPlayed = game.history[game.history.length - 1].day;
-      const score = Math.max(0, Math.round(game.cash * 10 + game.reputation * 100 + daysPlayed * 5));
+      const score = Sim.score(game);
       const headline = game.endReason === "bankruptcy" ? "The stand ran out of cash." : "That's a wrap on the season!";
       app.innerHTML = `<section class="card final-score">
         <h2 tabindex="-1">${headline}</h2>
@@ -513,94 +687,20 @@
       </section>`;
     }
 
-    function buySupply(key, amount) {
-      const cost = game.current.prices[key] * amount;
-      if (game.cash + 1e-9 < cost) return;
-      game.cash = Math.round((game.cash - cost) * 100) / 100;
-      game.supplies[key] += amount;
-      game.current.purchases += cost;
-      refreshPlanning();
-      const unit = SUPPLY_INFO.find(item => item.key === key).unit;
-      announce(`Bought ${amount} ${unit} for ${money(cost)}. Cash ${money(game.cash)}.`);
-    }
-
-    function buyUpgrade(key) {
-      const isCooler = key === "cooler";
-      const owned = isCooler ? game.cooler : game.sign;
-      const cost = isCooler ? CONFIG.coolerCost : CONFIG.signCost;
-      if (owned || game.cash < cost) return;
-      game.cash -= cost;
-      if (isCooler) game.cooler = true;
-      else game.sign = true;
-      game.current.upgradesCost += cost;
-      refreshPlanning();
-      announce(`${isCooler ? "Cooler box" : "Painted sign"} installed. Cash ${money(game.cash)}.`);
-    }
-
-    function serveDay() {
-      const d = game.current;
-      const actualTemp = Math.round(clamp(d.forecastTemp + Math.round(randomBetween(-4, 4)), 10, 39));
-      const actualSky = Math.random() < CONFIG.skyChangeChance
-        ? SKY.filter(sky => sky !== d.forecastSky)[Math.floor(Math.random() * 2)]
-        : d.forecastSky;
-      const taste = tasteFor(actualTemp);
-      const eventMultiplier = d.event ? d.event.multiplier : 1;
-      const referencePrice = 0.5 + 0.025 * actualTemp;
-      let demand = 20 + Math.max(0, actualTemp - 12) * 1.6;
-      demand *= actualSky === "rain" ? 0.35 : actualSky === "cloudy" ? 0.8 : 1;
-      demand *= eventMultiplier;
-      demand *= 0.6 + game.reputation * 0.8;
-      demand *= game.sign ? CONFIG.upgradeSignDemand : 1;
-      demand *= 1 + d.ad * CONFIG.advertisingPerDollar;
-      demand *= Math.min(1.6, (referencePrice / game.price) ** 1.8);
-      demand *= 0.4 + 0.8 * taste;
-      demand *= randomBetween(0.9, 1.1);
-      demand = Math.max(0, demand);
-      const available = possibleCups();
-      const customers = Math.round(demand);
-      const sold = Math.min(customers, available);
-      const pitchersUsed = Math.ceil(sold / 8);
-      for (const key of ["lemons", "sugar", "ice"]) game.supplies[key] -= pitchersUsed * game.recipe[key];
-      game.supplies.cups -= sold;
-      const sales = sold * game.price;
-      const stockCost = d.purchases;
-      const upgradeCost = d.upgradesCost;
-      const profit = sales - CONFIG.rent - d.ad - stockCost - upgradeCost;
-      game.cash = Math.round((game.cash + sales - CONFIG.rent - d.ad) * 100) / 100;
-      const turnedAway = customers > sold;
-      game.reputation = clamp(
-        game.reputation + (taste - 0.55) * 0.1 - (turnedAway ? (customers - sold) / Math.max(1, customers) * CONFIG.turnedAwayPenalty : 0),
-        0, 1
-      );
-      if (game.cooler) game.supplies.ice = Math.ceil(game.supplies.ice / 2);
-      else game.supplies.ice = 0;
-      game.supplies.lemons = Math.floor(game.supplies.lemons * 0.75);
-      game.history.push({ day: game.day, cash: game.cash });
-      const tips = [];
-      if (sold < customers) tips.push(`You could have sold more: supplies capped sales at ${sold} cups.`);
-      if (actualSky === "rain") tips.push("Rain kept many passers-by away.");
-      if (taste < 0.65) tips.push("The recipe missed the mark; try tuning the mix for the weather.");
-      if (sold === 0) tips.push("No cups sold—check your recipe and stock before opening.");
-      if (tips.length === 0) tips.push("A well-stocked stand and a tasty mix made the most of today's crowd.");
-      const ends = game.cash < 0 || game.day >= CONFIG.days;
-      if (game.cash < 0) game.endReason = "bankruptcy";
-      game.lastResult = {
-        day: game.day, temp: actualTemp, sky: actualSky, forecastTemp: d.forecastTemp, forecastSky: d.forecastSky,
-        event: d.event, demand: customers, sold, available, sales, ad: d.ad, stockCost, upgradeCost,
-        profit, taste, tip: tips.join(" "), ends
-      };
-      game.phase = "results";
+    function serve() {
+      const { state, result } = Sim.serveDay(game, rng);
+      game = { ...state, phase: "results", lastResult: result };
       render();
-      announce(`Day ${game.lastResult.day}: sold ${sold} of ${customers} cups, day ${profit >= 0 ? "profit" : "loss"} ${money(Math.abs(profit))}. Cash ${money(game.cash)}.`);
+      announce(`Day ${result.day}: sold ${result.sold} of ${result.demand} cups, day ${result.profit >= 0 ? "profit" : "loss"} ${money(Math.abs(result.profit))}. Cash ${money(game.cash)}.`);
     }
 
     app.addEventListener("input", event => {
       const target = event.target;
       if (target.matches("[data-recipe]")) {
-        game.recipe[target.dataset.recipe] = Number(target.value);
+        game = Sim.setRecipe(game, { [target.dataset.recipe]: Number(target.value) });
         updateLive();
       } else if (target.id === "advertising") {
-        game.current.ad = Number(target.value);
+        game = Sim.setAdvertising(game, Number(target.value));
         updateLive();
       }
     });
@@ -608,23 +708,31 @@
     app.addEventListener("click", event => {
       const button = event.target.closest("button");
       if (!button || button.disabled) return;
-      if (button.dataset.buy) buySupply(button.dataset.buy, Number(button.dataset.amount));
-      else if (button.dataset.upgrade) buyUpgrade(button.dataset.upgrade);
-      else if (button.dataset.price) {
-        game.price = clamp(Math.round((game.price + Number(button.dataset.price) * 0.05) * 100) / 100, 0.25, 4);
+      if (button.dataset.buy) {
+        const { buy: key } = button.dataset;
+        const amount = Number(button.dataset.amount);
+        const next = Sim.buySupply(game, key, amount);
+        if (!next) return;
+        const cost = game.cash - next.cash;
+        game = next;
+        refreshPlanning();
+        announce(`Bought ${amount} ${SUPPLY_INFO.find(item => item.key === key).unit} for ${money(cost)}. Cash ${money(game.cash)}.`);
+      } else if (button.dataset.upgrade) {
+        const next = Sim.buyUpgrade(game, button.dataset.upgrade);
+        if (!next) return;
+        game = next;
+        refreshPlanning();
+        announce(`${button.dataset.upgrade === "cooler" ? "Cooler box" : "Painted sign"} installed. Cash ${money(game.cash)}.`);
+      } else if (button.dataset.price) {
+        game = Sim.setPrice(game, game.price + Number(button.dataset.price) * CONFIG.priceStep);
         refreshPlanning();
         announce(`Price ${money(game.price)} per cup.`);
-      } else if (button.dataset.action === "serve") serveDay();
+      } else if (button.dataset.action === "serve") serve();
       else if (button.dataset.action === "continue") {
-        if (game.lastResult.ends) {
-          game.phase = "final";
-          render();
-        } else {
-          game.day += 1;
-          game.current = makeDay(game.day);
-          game.phase = "planning";
-          render();
-        }
+        game = game.lastResult.ends
+          ? { ...game, phase: "final" }
+          : { ...Sim.nextDay(game, rng), phase: "planning" };
+        render();
       } else if (button.dataset.action === "restart") resetGame();
     });
 
